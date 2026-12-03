@@ -97,6 +97,10 @@ Client runs Stockfish and sends the analysis to server.
 The client can optionally report progress to the server, by sending null for
 the pending moves in `analysis`.
 
+When Alice-Stockfish reports an explicit draw with `bestmove (none)` and no
+UCI score, the client reports the position as a completed row with
+`"score": {"cp": 0}`.
+
 ```javascript
 POST http://lichess.org/fishnet/analysis/{work_id}
 

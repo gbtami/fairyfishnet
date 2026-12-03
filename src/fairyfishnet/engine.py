@@ -228,6 +228,7 @@ def go(
 
     info = {}
     info["bestmove"] = None
+    alice_draw = False
 
     while True:
         command, arg = recv_uci(p, timeout=_time_left(deadline))
@@ -236,10 +237,16 @@ def go(
             bestmove = arg.split()[0]
             if bestmove and bestmove != "(none)":
                 info["bestmove"] = bestmove
+            elif alice_draw and "score" not in info:
+                # Alice-Stockfish can report a rule draw without a UCI score.
+                info["score"] = {"cp": 0}
+                info.setdefault("depth", 0)
             return info
 
         elif command == "info":
             arg = arg or ""
+            if variant == "alice" and arg.startswith("string alice_result result=1/2-1/2 "):
+                alice_draw = True
 
             # Parse all other parameters
             score_kind, score_value, lowerbound, upperbound = None, None, False, False

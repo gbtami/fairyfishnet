@@ -194,7 +194,7 @@ class Worker(threading.Thread):
                 if engine_timeout:
                     logging.exception("Engine process timed out. Backing off %0.1fs", t)
                 else:
-                    logging.exception("Engine process has died. Backing off %0.1fs", t)
+                    logging.exception("Engine process failed. Backing off %0.1fs", t)
 
             # Tell server this abort is from an engine failure so it can cap retries
             # and avoid rescheduling the same crashing/hanging position forever.
@@ -542,6 +542,9 @@ class Worker(threading.Thread):
             logging.log(PROGRESS, "Analysing %s: %s", variant, self.job_name(job, ply))
 
             part = go(self.stockfish, fen, moves[0:ply], nodes=nodes, movetime=4000, variant=variant, chess960=chess960)
+
+            if "score" not in part:
+                raise OSError("Engine did not report an analysis score at ply %d" % ply)
 
             if "mate" not in part["score"] and "time" in part and part["time"] < 100:
                 logging.warning("Very low time reported: %d ms.", part["time"])

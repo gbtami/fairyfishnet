@@ -1,6 +1,9 @@
 import configparser
 from contextlib import contextmanager
+from io import StringIO
+from types import SimpleNamespace
 
+import fairyfishnet.engine as engine_module
 import fairyfishnet.worker as worker_module
 from fairyfishnet.constants import ABORT_REASON_ENGINE_CRASH, ABORT_REASON_VARIANTS_UNAVAILABLE
 from fairyfishnet.errors import EngineVariantConflict, VariantsIniError
@@ -233,3 +236,70 @@ def test_alice_analysis_does_not_reset_dedicated_variant(monkeypatch):
 
     assert "analysis" in result
     assert variant_calls == []
+
+
+def test_alice_analysis_reports_rule_draw_and_continues(monkeypatch):
+    worker = make_worker("./alice-stockfish")
+    worker.stockfish = SimpleNamespace(pid=1, stdin=StringIO())
+    worker.engine_kind = "alice"
+    monkeypatch.setattr(worker, "start_stockfish", lambda kind: None)
+    responses = iter(
+        [
+            ("readyok", ""),
+            ("info", "string alice_result result=1/2-1/2 reason=rule_draw"),
+            ("bestmove", "(none)"),
+            ("info", "depth 2 score cp 10 nodes 32 pv e2e4"),
+            ("bestmove", "e2e4"),
+        ]
+    )
+    monkeypatch.setattr(engine_module, "recv_uci", lambda p, timeout=None: next(responses))
+    worker.job = {
+        "work": {"type": "analysis", "id": "alice-draw"},
+        "variant": "alice",
+        "position": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "moves": "e2e4",
+    }
+
+    path, result = worker.work()
+
+    assert path == "analysis/alice-draw"
+    earlier, terminal = result["analysis"]
+    assert earlier["score"] == {"cp": 10}
+    assert terminal["score"] == {"cp": 0}
+    assert terminal["depth"] == 0
+    assert terminal["bestmove"] is None
+    assert worker.positions == 2
+    assert worker.nodes == 32
+
+
+def test_worker_recovers_from_unexplained_scoreless_analysis(monkeypatch):
+    worker = make_worker("./alice-stockfish")
+    worker.stockfish = SimpleNamespace(poll=lambda: None)
+    worker.engine_kind = "alice"
+    worker.job = {
+        "work": {"type": "analysis", "id": "alice-scoreless"},
+        "variant": "alice",
+        "position": "alice-start-fen",
+        "moves": "e2e4",
+    }
+    worker.backoff = iter([0.0])
+    monkeypatch.setattr(worker, "start_stockfish", lambda kind: None)
+    monkeypatch.setattr(worker_module, "setoption", lambda *args: None)
+    monkeypatch.setattr(worker_module, "send", lambda *args: None)
+    monkeypatch.setattr(worker_module, "isready", lambda *args: None)
+    monkeypatch.setattr(worker_module, "go", lambda *args, **kwargs: {"bestmove": None})
+    aborted = []
+    killed = []
+    monkeypatch.setattr(worker, "abort_job", lambda error=None: aborted.append(error))
+    monkeypatch.setattr(worker, "kill_stockfish", lambda: killed.append(True))
+
+    worker.run_inner()
+
+    assert aborted == [
+        {
+            "reason": ABORT_REASON_ENGINE_CRASH,
+            "kind": "OSError",
+            "message": "Engine did not report an analysis score at ply 1",
+        }
+    ]
+    assert killed == [True]
