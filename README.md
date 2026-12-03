@@ -30,6 +30,22 @@ uv tool upgrade fairyfishnet
 
 The extra `pip` package keeps the worker's existing `--auto-update` behavior available inside the isolated uv tool environment.
 
+### Worker logs
+
+The worker prints its log path at startup and saves progress messages, warnings,
+and tracebacks there. The default directories are:
+
+- Windows — `%LOCALAPPDATA%\fairyfishnet\Logs`
+- macOS — `~/Library/Logs/fairyfishnet`
+- Linux — `${XDG_STATE_HOME:-$HOME/.local/state}/fairyfishnet/log`
+
+Each log has a 1 MiB limit with two backups. The default directory supports two
+simultaneous fairyfishnet processes under the same account, for up to 6 MiB of
+logs in total. Additional processes use the console unless given a separate path
+with `--log-file PATH`. Use `--no-log-file` for console-only logging and
+`-vvv` to capture full engine traffic for a reproduction. Include the relevant
+log file or backup when reporting a crash.
+
 ### systemd
 
 Generate a service file after configuring the worker:

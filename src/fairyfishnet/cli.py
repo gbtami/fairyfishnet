@@ -50,7 +50,7 @@ from .constants import (
 from .cpuid import cmd_cpuid
 from .downloads import update_available, update_self
 from .errors import ConfigError, Shutdown, ShutdownSoon, UpdateRequired
-from .logging_utils import intro, setup_logging
+from .logging_utils import intro, setup_logging, worker_file_logging
 from .variants import (
     VARIANTS_CACHE_CLEANUP_INTERVAL,
     cleanup_variants_ini_cache,
@@ -91,7 +91,14 @@ class SignalHandler(object):
 
 def cmd_run(args):
     conf = load_conf(args)
+    if args.no_log_file:
+        return _run_worker(args, conf)
 
+    with worker_file_logging(args.verbose, conf_get(conf, "Key"), args.log_file):
+        return _run_worker(args, conf)
+
+
+def _run_worker(args, conf):
     if args.auto_update:
         print()
         print("### Updating ...")
@@ -340,6 +347,12 @@ def cmd_systemd(args):
         builder.append(shell_quote(option_value))
     if args.auto_update:
         builder.append("--auto-update")
+    if args.verbose:
+        builder.append("-" + "v" * min(args.verbose, 3))
+    if args.no_log_file:
+        builder.append("--no-log-file")
+    if args.log_file is not None:
+        builder.extend(["--log-file", shell_quote(os.path.abspath(os.path.expanduser(args.log_file)))])
 
     builder.append("run")
 
@@ -380,6 +393,9 @@ def main(argv):
     parser = argparse.ArgumentParser(description=DESCRIPTION)
     parser.add_argument("--verbose", "-v", default=0, action="count", help="increase verbosity")
     parser.add_argument("--version", action="version", version="fishnet v{0}".format(__version__))
+    logs = parser.add_mutually_exclusive_group()
+    logs.add_argument("--log-file", metavar="PATH", help="write rotating worker logs to this path")
+    logs.add_argument("--no-log-file", action="store_true", help="disable worker file logging")
 
     g = parser.add_argument_group("configuration")
     g.add_argument("--auto-update", action="store_true", help="automatically install available updates")

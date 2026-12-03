@@ -226,7 +226,6 @@ class Worker(threading.Thread):
                 logging.debug("No job found. Backing off %0.1fs", t)
                 self.sleep.wait(t)
             elif response.status_code == 202:
-                logging.debug("Got job: %s", response.text)
                 try:
                     self.job = response_json(response, "fishnet acquire")
                 except JsonResponseError as err:
@@ -245,7 +244,7 @@ class Worker(threading.Thread):
                 self.job = None
                 t = next(self.backoff) + (60 if response.status_code == 429 else 0)
                 try:
-                    logging.debug("Client error: HTTP %d %s: %s", response.status_code, response.reason, response.text)
+                    logging.debug("Client error: HTTP %d %s", response.status_code, response.reason)
                     error = response_json(response, "fishnet client error response")["error"]
                     logging.error(error)
 
@@ -254,11 +253,10 @@ class Worker(threading.Thread):
                         raise UpdateRequired()
                 except (KeyError, ValueError, JsonResponseError):
                     logging.error(
-                        "Client error: HTTP %d %s. Backing off %0.1fs. Request was: %s",
+                        "Client error: HTTP %d %s. Backing off %0.1fs",
                         response.status_code,
                         response.reason,
                         t,
-                        json.dumps(request),
                     )
                 self.sleep.wait(t)
             else:

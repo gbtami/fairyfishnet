@@ -7,7 +7,13 @@
 
 import collections
 import logging
+import os
 import sys
+from contextlib import ExitStack, contextmanager
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from platformdirs import user_log_path
 
 from .constants import __version__
 
@@ -32,6 +38,9 @@ def intro():
 
 PROGRESS = 15
 ENGINE = 5
+LOG_MAX_BYTES = 1024 * 1024
+LOG_BACKUPS = 2
+LOG_RECORD_MAX_BYTES = 16 * 1024
 logging.addLevelName(PROGRESS, "PROGRESS")
 logging.addLevelName(ENGINE, "ENGINE")
 
@@ -121,6 +130,96 @@ class CensorLogFilter(logging.Filter):
         elif isinstance(record.args, dict):
             record.args = {key: self.censor(value) for key, value in record.args.items()}
         return True
+
+
+class WorkerLogFormatter(LogFormatter):
+    def __init__(self, key):
+        super().__init__("%(asctime)s %(message)s")
+        self.censor = CensorLogFilter(key)
+
+    def format(self, record):
+        return self.censor.censor(super().format(record))
+
+
+class WorkerLogHandler(RotatingFileHandler):
+    def _open(self):
+        # Unbuffered binary writes make rotation count bytes on every platform.
+        return open(
+            self.baseFilename,
+            self.mode + "b",
+            buffering=0,
+            opener=lambda path, flags: os.open(path, flags, 0o600),
+        )
+
+    def emit(self, record):
+        try:
+            message = (self.format(record) + "\n").encode("utf-8", errors="backslashreplace")
+            if len(message) > LOG_RECORD_MAX_BYTES:
+                # Drop any partial UTF-8 character at the truncation boundary.
+                suffix = b" ... [truncated]\n"
+                prefix = message[: LOG_RECORD_MAX_BYTES - len(suffix)].decode("utf-8", errors="ignore")
+                message = prefix.encode("utf-8") + suffix
+            if self.stream.tell() + len(message) > self.maxBytes:
+                self.doRollover()
+            if self.stream.write(message) != len(message):
+                raise OSError("Incomplete log write")
+        except OSError as err:
+            self.setLevel(logging.CRITICAL + 1)
+            logging.warning(
+                "Could not write worker log %s (%s). Continuing with console logging.", self.baseFilename, err
+            )
+
+
+@contextmanager
+def _lock_log_file(path):
+    # Keep the separate lock file in place while rotating the log. The OS
+    # releases the lock when the process closes the descriptor or exits.
+    with path.with_name(path.name + ".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+@contextmanager
+def worker_file_logging(verbosity, key, filename=None):
+    logger = logging.getLogger()
+    destination = filename if filename is not None else "the default log directory"
+    with ExitStack() as cleanup:
+        try:
+            if filename is None:
+                directory = user_log_path("fairyfishnet", appauthor=False)
+                destination = directory
+                paths = (directory / "fairyfishnet.log", directory / "fairyfishnet-2.log")
+            else:
+                paths = (Path(filename).expanduser().absolute(),)
+
+            paths[0].parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for path in paths:
+                try:
+                    cleanup.enter_context(_lock_log_file(path))
+                    break
+                except OSError:
+                    if path == paths[-1]:
+                        raise
+
+            handler = WorkerLogHandler(path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS)
+        except (OSError, RuntimeError, ValueError) as err:
+            logging.warning("Could not open worker log at %s (%s). Continuing with console logging.", destination, err)
+        else:
+            cleanup.callback(handler.close)
+            handler.setFormatter(WorkerLogFormatter(key))
+            handler.setLevel(ENGINE if verbosity >= 3 else logging.DEBUG if verbosity >= 2 else PROGRESS)
+            logger.addHandler(handler)
+            cleanup.callback(logger.removeHandler, handler)
+            logging.info("Logging fairyfishnet %s to %s", __version__, handler.baseFilename)
+        yield
 
 
 def setup_logging(verbosity, stream=sys.stdout):
