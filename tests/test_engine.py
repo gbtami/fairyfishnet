@@ -1,4 +1,7 @@
+import pytest
+
 import fairyfishnet.engine as engine
+from fairyfishnet import minase
 
 
 def test_file_of_counts_multi_digit_empty_squares():
@@ -84,3 +87,28 @@ def test_uci_detects_variant_combo_with_non_chess_default(monkeypatch):
     assert info["name"] == "Alice-Stockfish"
     assert variants == {"alice"}
     assert sent == [(process, "uci")]
+
+
+def test_minase_conversion_roundtrip():
+    for uci, usi in [("a1l12+", "12l1a+"), ("d6d7e7", "9g9f8f"), ("j12k11j12", "3a2b3a")]:
+        assert minase.to_usi(uci) == usi
+        assert minase.to_uci(usi) == uci
+    assert minase.to_sfen("11k/12/12/12/12/12/12/12/12/12/12/K11 b g5 42").endswith(" w 6h 42")
+    result = minase.convert_result({"bestmove": "9g9f8f", "pv": "9g9f8f 11a11j+ 3a2b3a"})
+    assert result == {"bestmove": "d6d7e7", "pv": "d6d7e7 b12b3+ j12k11j12"}
+    with pytest.raises(OSError):
+        minase.to_usi("a1a2\nquit")
+    with pytest.raises(OSError):
+        minase.to_uci("13a1b")
+
+
+def test_minase_usi_handshake(monkeypatch):
+    responses = iter([("id", "name minase"), ("usiok", ""), ("readyok", "")])
+    sent = []
+    monkeypatch.setattr(engine, "recv_uci", lambda p, timeout=None: next(responses))
+    monkeypatch.setattr(engine, "send", lambda p, line: sent.append(line))
+    assert engine.init_minase(object(), "eval.nnue", 2, 128)["name"] == "minase"
+    assert sent[0] == "usi"
+    assert sent[-1] == "isready"
+    assert "setoption name RuleSet value lishogi" in sent
+    assert "setoption name EvalFile value eval.nnue" in sent

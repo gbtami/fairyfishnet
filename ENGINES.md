@@ -43,7 +43,8 @@ Each internal `Worker` owns at most one engine subprocess at a time. The engine 
 is chosen from the acquired job:
 
 - ordinary variants -> Fairy-Stockfish;
-- `alice` -> Alice-Stockfish, when that optional engine is available.
+- `alice` -> Alice-Stockfish, when that optional engine is available;
+- `chushogi` -> Minase, when configured and validated.
 
 When the next job requires another engine kind, the current subprocess is stopped
 and the required engine is started. This avoids keeping a second engine and hash
@@ -84,6 +85,31 @@ Alice support for that worker without disabling Fairy-Stockfish work.
 The `[AliceStockfish]` section is deliberately separate from `[Stockfish]`; options
 valid for one engine are not assumed to exist on the other. For example,
 Alice-Stockfish 1.0 does not advertise `UCI_AnalyseMode`.
+
+## Chu Shogi (Minase)
+
+Build [Minase](https://github.com/stepney141/minase) with
+`cargo build --release --locked` and download a compatible lishogi NNUE network
+from [minase-nets](https://huggingface.co/stepney141/minase-nets). Configure both
+paths in the existing worker configuration. The command runs in `EngineDir`.
+
+```ini
+[Fishnet]
+MinaseCommand = /path/to/minase/target/release/minase --protocol usi
+MinaseEvalFile = /path/to/minase.nnue
+```
+
+Tested with Minase 3.9.0 and the lishogi network ending in `41502087.nnue`.
+The worker selects `RuleSet=lishogi`, applies its thread and hash budgets, and
+requires a successful USI handshake, ready check, and depth-one move with a
+score before advertising `chushogi`. Missing or invalid settings disable this
+capability. Restart the worker after changing the command or network.
+
+The adapter converts PyChess FEN and UCI history to extended SFEN and USI,
+including the lion capture square. Each search replays the full prefix from the
+initial position. Minase's `state` command supplies terminal outcomes. AI levels
+use depth and time budgets. Analysis uses the job's node limit and a time cap.
+Best moves and principal variations return to the server in PyChess coordinates.
 
 ## Adding another dedicated engine
 

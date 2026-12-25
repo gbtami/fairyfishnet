@@ -177,6 +177,54 @@ def test_alice_job_uses_dedicated_engine_without_variants_ini(monkeypatch):
     assert starts == ["alice"]
 
 
+def test_minase_search_and_analysis_keep_fishnet_coordinates(monkeypatch):
+    worker = make_worker()
+    worker.minase_command = "./minase --protocol usi"
+    worker.stockfish = SimpleNamespace(pid=1, stdin=StringIO())
+    worker.engine_kind = "chushogi"
+    worker.stockfish_info = {"name": "Minase"}
+    starts = []
+    monkeypatch.setattr(worker, "start_stockfish", starts.append)
+    replies = iter(
+        [
+            ("state", "rules lishogi board 12 b status ongoing"),
+            ("info", "depth 2 score cp 15 nodes 23 pv 9g9f8f 11a11j+"),
+            ("bestmove", "9g9f8f ponder 11a11j+"),
+            ("state", "rules lishogi board 12 w status win black royal-capture"),
+            ("state", "rules lishogi board 12 b status ongoing"),
+            ("info", "depth 1 score mate +0 nodes 10 pv 9g9f8f"),
+            ("bestmove", "9g9f8f"),
+        ]
+    )
+    monkeypatch.setattr(engine_module, "recv_uci", lambda p, timeout=None: next(replies))
+    worker.job = {
+        "work": {"type": "move", "id": "chu", "level": 2},
+        "variant": "chushogi",
+        "position": "1r9k/12/12/12/12/3pp7/3N8/12/12/12/12/K11 w - 1",
+        "moves": "",
+    }
+    path, result = worker.work()
+    assert path == "move/chu"
+    assert result["move"] == {"bestmove": "d6d7e7"}
+    assert result["fishnet"]["capabilities"]["variants"] == ["chushogi"]
+
+    worker.job["work"]["type"] = "analysis"
+    worker.job["moves"] = "d6d7e7"
+    path, result = worker.work()
+    assert path == "analysis/chu"
+    first, last = result["analysis"]
+    assert last["score"] == {"mate": -1}
+    assert first["score"] == {"mate": 1}
+    assert first["pv"] == "d6d7e7"
+    assert starts == ["chushogi", "chushogi"]
+    commands = worker.stockfish.stdin.getvalue().splitlines()
+    assert commands.count("usinewgame") == 3
+    assert commands.count("state") == 3
+    assert len([line for line in commands if line.startswith("go ")]) == 2
+    assert "position sfen 1r9k/12/12/12/12/3pp7/3N8/12/12/12/12/K11 b - 1 moves 9g9f8f" in commands
+    assert not any(line.startswith(("uci", "setoption", "d")) for line in commands)
+
+
 def test_alice_bestmove_does_not_reset_dedicated_variant(monkeypatch):
     worker = make_worker("./alice-stockfish")
     worker.stockfish = object()

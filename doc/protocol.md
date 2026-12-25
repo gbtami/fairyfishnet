@@ -76,6 +76,12 @@ These capabilities describe server-side fairyfishnet work only; they do not asse
 
 For Alice Chess, fairyfishnet advertises `alice` only after its optional Alice-Stockfish executable passes startup, UCI-variant, configured-option, and shallow-search validation. A worker without a usable Alice-Stockfish executable continues to process ordinary Fairy-Stockfish work normally.
 
+A worker with a validated Minase search advertises `chushogi`. Jobs carry the
+four-field PyChess FEN and UCI moves, including three-square lion moves such
+as `d6d7e7`. The worker converts coordinates only for its USI subprocess. It
+returns UCI `bestmove` and `pv` and omits the optional move FEN echo. The
+server checks the job history before applying a move.
+
 Variant rules
 -------------
 

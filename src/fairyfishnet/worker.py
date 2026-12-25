@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from typing import Any, Dict, List
 
-from .config import get_endpoint, get_engine_dir, get_key, get_stockfish_command, start_backoff
+from .config import conf_get, get_endpoint, get_engine_dir, get_key, get_stockfish_command, start_backoff
 from .constants import (
     ABORT_REASON_ENGINE_CRASH,
     ABORT_REASON_ENGINE_TIMEOUT,
@@ -31,6 +31,7 @@ from .dependencies import HTTPAdapter, requests
 from .engine import (
     current_fen,
     go,
+    init_minase,
     isready,
     kill_process,
     modded_variant,
@@ -95,12 +96,13 @@ class ProgressReporter(threading.Thread):
 
 
 class Worker(threading.Thread):
-    def __init__(self, conf, threads, memory, progress_reporter, alice_stockfish_command=None):
+    def __init__(self, conf, threads, memory, progress_reporter, alice_stockfish_command=None, minase_command=None):
         super(Worker, self).__init__()
         self.conf = conf
         self.threads = threads
         self.memory = memory
         self.alice_stockfish_command = alice_stockfish_command
+        self.minase_command = minase_command
 
         self.progress_reporter = progress_reporter
 
@@ -159,8 +161,6 @@ class Worker(threading.Thread):
     def run_inner(self):
         try:
             # Check if the required engine is still alive and start, if necessary.
-            # Alice jobs use the optional Alice-Stockfish process; every other
-            # variant keeps using the normal Fairy-Stockfish process.
             self.start_stockfish(self._engine_kind_for_job(self.job))
 
             # Do the next work unit
@@ -300,11 +300,12 @@ class Worker(threading.Thread):
             self.engine_kind = None
 
     def _engine_kind_for_job(self, job):
-        if job and job.get("variant", "standard").lower() == "alice":
-            return "alice"
-        return "fairy"
+        variant = job.get("variant", "standard").lower() if job else "standard"
+        return variant if variant in ("alice", "chushogi") else "fairy"
 
     def start_stockfish(self, engine_kind="fairy"):
+        if engine_kind == "chushogi" and not self.minase_command:
+            raise VariantsIniError("This worker has no usable Minase engine")
         if engine_kind == "alice" and not self.alice_stockfish_command:
             raise VariantsIniError("This worker has no usable Alice-Stockfish engine")
 
@@ -320,13 +321,21 @@ class Worker(threading.Thread):
                     self.stockfish = None
                     self.engine_kind = None
 
-            command = (
-                self.alice_stockfish_command if engine_kind == "alice" else get_stockfish_command(self.conf, False)
-            )
+            if engine_kind == "chushogi":
+                command = self.minase_command
+            elif engine_kind == "alice":
+                command = self.alice_stockfish_command
+            else:
+                command = get_stockfish_command(self.conf, False)
             self.stockfish = open_process(command, get_engine_dir(self.conf))
             self.engine_kind = engine_kind
 
         try:
+            if engine_kind == "chushogi":
+                self.stockfish_info = init_minase(
+                    self.stockfish, conf_get(self.conf, "MinaseEvalFile"), self.threads, self.memory
+                )
+                return
             self.stockfish_info, variants = uci(self.stockfish)
             if engine_kind == "alice" and "alice" not in variants:
                 raise VariantsIniError("Alice-Stockfish does not advertise the alice UCI variant")
@@ -371,6 +380,8 @@ class Worker(threading.Thread):
         optional_variants = []
         if self.alice_stockfish_command:
             optional_variants.append("alice")
+        if self.minase_command:
+            optional_variants.append("chushogi")
         return {
             "fishnet": {
                 "version": __version__,
@@ -418,9 +429,8 @@ class Worker(threading.Thread):
         engine_kind = self._engine_kind_for_job(job)
         self.start_stockfish(engine_kind)
 
-        # Alice-Stockfish is a dedicated single-variant engine. It must not be
-        # given Fairy-Stockfish VariantPath payloads.
-        if engine_kind == "alice":
+        # Dedicated engines do not consume Fairy-Stockfish VariantPath payloads.
+        if engine_kind != "fairy":
             yield None
             return
 
@@ -441,27 +451,30 @@ class Worker(threading.Thread):
         with use_engine_variants(self.stockfish, *args) as variants_ini:
             yield variants_ini
 
+    def _prepare_search(self, variant, chess960, nnue, level=None):
+        if self.engine_kind == "chushogi":
+            return
+        # Alice-Stockfish exits on redundant UCI_Variant registration.
+        if self.engine_kind != "alice":
+            set_variant_options(self.stockfish, variant, chess960, nnue)
+        setoption(self.stockfish, "Skill Level", 20 if level is None else LVL_SKILL[level])
+        if self.engine_kind != "alice":
+            setoption(self.stockfish, "UCI_AnalyseMode", level is None)
+        send(self.stockfish, "ucinewgame")
+        isready(self.stockfish)
+
     def _bestmove(self, job, variants_ini):
         lvl = job["work"]["level"]
         variant = job.get("variant", "standard")
         chess960 = job.get("chess960", False)
         fen = job["position"]
-        moves = job["moves"].split(" ")
+        moves = job["moves"].split() if variant == "chushogi" else job["moves"].split(" ")
         nnue = job.get("nnue", True)
 
         logging.debug("Playing %s (%s) with lvl %d", self.job_name(job), variant, lvl)
 
         variant = modded_variant(variant, chess960, fen)
-        # Alice-Stockfish is already permanently in Alice mode. In particular,
-        # do not send its single-value UCI_Variant option again: version 1.0
-        # treats that as a duplicate variant registration and exits.
-        if self.engine_kind != "alice":
-            set_variant_options(self.stockfish, variant, chess960, nnue)
-        setoption(self.stockfish, "Skill Level", LVL_SKILL[lvl])
-        if self.engine_kind != "alice":
-            setoption(self.stockfish, "UCI_AnalyseMode", False)
-        send(self.stockfish, "ucinewgame")
-        isready(self.stockfish)
+        self._prepare_search(variant, chess960, nnue, level=lvl)
 
         movetime = int(round(LVL_MOVETIMES[lvl] / (self.threads * 0.9 ** (self.threads - 1))))
 
@@ -471,8 +484,8 @@ class Worker(threading.Thread):
             fen,
             moves,
             movetime=movetime,
-            clock=job["work"].get("clock"),
-            depth=LVL_DEPTHS[lvl],
+            clock=None if variant == "chushogi" else job["work"].get("clock"),
+            depth=max(1, lvl) if variant == "chushogi" else LVL_DEPTHS[lvl],
             variant=variant,
             chess960=chess960,
         )
@@ -491,10 +504,10 @@ class Worker(threading.Thread):
         self.nodes += part.get("nodes", 0)
         self.positions += 1
 
-        fen = current_fen(self.stockfish)
-
         result = self.make_request()
-        result["move"] = {"bestmove": part["bestmove"], "fen": fen}
+        result["move"] = {"bestmove": part["bestmove"]}
+        if self.engine_kind != "chushogi":
+            result["move"]["fen"] = current_fen(self.stockfish)
         return result
 
     def analysis(self, job):
@@ -505,7 +518,7 @@ class Worker(threading.Thread):
         variant = job.get("variant", "standard")
         chess960 = job.get("chess960", False)
         fen = job["position"]
-        moves = job["moves"].split(" ")
+        moves = job["moves"].split() if variant == "chushogi" else job["moves"].split(" ")
         nnue = job.get("nnue", True)
 
         result = self.make_request()
@@ -514,13 +527,7 @@ class Worker(threading.Thread):
         start = last_progress_report = time.time()
 
         variant = modded_variant(variant, chess960, fen)
-        if self.engine_kind != "alice":
-            set_variant_options(self.stockfish, variant, chess960, nnue)
-        setoption(self.stockfish, "Skill Level", 20)
-        if self.engine_kind != "alice":
-            setoption(self.stockfish, "UCI_AnalyseMode", True)
-        send(self.stockfish, "ucinewgame")
-        isready(self.stockfish)
+        self._prepare_search(variant, chess960, nnue)
 
         nodes = job.get("nodes") or 3500000
         skip = job.get("skipPositions", [])

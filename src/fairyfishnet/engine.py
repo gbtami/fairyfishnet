@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 
+from . import minase
 from .constants import (
     ENGINE_GO_FALLBACK_TIMEOUT,
     ENGINE_GO_GRACE_TIMEOUT,
@@ -121,8 +122,8 @@ def recv_uci(p, timeout=None):
     return command, arg
 
 
-def uci(p, timeout=ENGINE_UCI_TIMEOUT):
-    send(p, "uci")
+def uci(p, timeout=ENGINE_UCI_TIMEOUT, *, protocol="uci"):
+    send(p, protocol)
 
     engine_info = {}
     variants = set()
@@ -131,7 +132,7 @@ def uci(p, timeout=ENGINE_UCI_TIMEOUT):
     while True:
         command, arg = recv_uci(p, timeout=_time_left(deadline))
 
-        if command == "uciok":
+        if command == protocol + "ok":
             return engine_info, variants
         elif command == "id":
             name_and_value = arg.split(None, 1)
@@ -157,10 +158,30 @@ def isready(p, timeout=ENGINE_READY_TIMEOUT):
         command, arg = recv_uci(p, timeout=_time_left(deadline))
         if command == "readyok":
             break
+        elif command == "info" and arg.startswith("string error:"):
+            raise OSError("Engine rejected configuration")
         elif command == "info" and arg.startswith("string "):
             pass
         else:
             logging.warning("Unexpected engine response to isready: %s %s", command, arg)
+
+
+def init_minase(p, network, threads, memory):
+    info, _ = uci(p, protocol="usi")
+    options = {
+        "RuleSet": "lishogi",
+        "EvalFile": network,
+        "Threads": str(threads),
+        "USI_Hash": str(memory),
+        # PyChess adjudicates the game. Keep playing even in lost positions.
+        "ResignValue": "99999",
+    }
+    for name, value in options.items():
+        setoption(p, name, value)
+    isready(p)
+    info.pop("author", None)
+    info["options"] = {"threads": str(threads), "hash": str(memory), "RuleSet": "lishogi"}
+    return info
 
 
 def current_fen(p, timeout=ENGINE_READY_TIMEOUT):
@@ -194,7 +215,28 @@ def setoption(p, name, value):
 def go(
     p, position, moves, movetime=None, clock=None, depth=None, nodes=None, variant=None, chess960=False, timeout=None
 ):
-    send(p, "position fen %s moves %s" % (position, " ".join(moves)))
+    if variant == "chushogi":
+        setup = "startpos" if position == "startpos" else "sfen " + minase.to_sfen(position)
+        history = " ".join(map(minase.to_usi, moves))
+        # Each prefix must be a new game, including after a terminal analysis row.
+        send(p, "usinewgame")
+        send(p, "position " + setup + (" moves " + history if history else ""))
+        # Minase rejects "go" after royal capture, bare king or repetition.
+        # Synchronize before search so an invalid history cannot reuse a stale board.
+        send(p, "state")
+        command, state = recv_uci(p, timeout=ENGINE_READY_TIMEOUT)
+        if command != "state" or " status " not in state:
+            raise OSError("Minase rejected the position")
+        status = state.split(" status ", 1)[1].split()
+        if status[:1] == ["draw"]:
+            return {"score": {"cp": 0}, "depth": 0, "bestmove": None}
+        if status[:2] in (["win", "black"], ["win", "white"]):
+            turn = state.split(" status ", 1)[0].split()[-1]
+            return {"score": {"mate": 1 if turn == status[1][0] else -1}, "depth": 0, "bestmove": None}
+        if status != ["ongoing"]:
+            raise OSError("Unexpected Minase game status")
+    else:
+        send(p, "position fen %s moves %s" % (position, " ".join(moves)))
 
     builder = []
     builder.append("go")
@@ -241,9 +283,11 @@ def go(
                 # Alice-Stockfish can report a rule draw without a UCI score.
                 info["score"] = {"cp": 0}
                 info.setdefault("depth", 0)
-            return info
+            return minase.convert_result(info) if variant == "chushogi" else info
 
         elif command == "info":
+            if variant == "chushogi" and arg.startswith("string error:"):
+                raise OSError("Minase rejected a search command")
             arg = arg or ""
             if variant == "alice" and arg.startswith("string alice_result result=1/2-1/2 "):
                 alice_draw = True
@@ -306,7 +350,11 @@ def go(
                     elif token == "upperbound":
                         upperbound = True
                     else:
-                        score_value = int(token)
+                        # USI preserves the sign of mate +0 / -0. JSON integers lose it.
+                        if variant == "chushogi" and score_kind == "mate" and token in ("+0", "-0"):
+                            score_value = 1 if token == "+0" else -1
+                        else:
+                            score_value = int(token)
                 elif current_parameter != "pv" or info.get("multipv", 1) == 1:
                     # Strings
                     if current_parameter in info:

@@ -320,6 +320,24 @@ def test_validate_stockfish_command_rejects_engine_without_custom_ini_support(tm
         config.validate_stockfish_command("./stockfish", conf)
 
 
+def test_minase_capability_requires_a_working_network_and_search(tmp_path, monkeypatch):
+    conf = make_conf(EngineDir=str(tmp_path))
+    assert config.validate_minase(conf) is None
+    conf.set("Fishnet", "MinaseCommand", "./minase --protocol usi")
+    with pytest.raises(ConfigError, match="MinaseEvalFile"):
+        config.validate_minase(conf)
+    conf.set("Fishnet", "MinaseEvalFile", "net.nnue")
+    process = object()
+    killed = []
+    monkeypatch.setattr(config, "open_process", lambda *args: process)
+    monkeypatch.setattr(config, "kill_process", killed.append)
+    monkeypatch.setattr(config, "init_minase", lambda *args: {})
+    monkeypatch.setattr(config, "go", lambda *args, **kwargs: {"bestmove": "d6d7e7"})
+    with pytest.raises(ConfigError, match="score"):
+        config.validate_minase(conf)
+    assert killed == [process]
+
+
 def test_validate_alice_stockfish_command_is_optional():
     assert config.validate_alice_stockfish_command("", make_conf()) is None
 

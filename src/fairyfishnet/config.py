@@ -33,7 +33,7 @@ from .constants import (
     required_engine_variants,
 )
 from .dependencies import requests
-from .engine import current_fen, go, isready, kill_process, open_process, setoption, uci
+from .engine import current_fen, go, init_minase, isready, kill_process, open_process, setoption, uci
 from .errors import ConfigError
 from .http_utils import response_json
 from .logging_utils import CensorLogFilter
@@ -327,6 +327,31 @@ def validate_alice_stockfish_command(alice_stockfish_command, conf):
         raise
     except Exception as err:
         raise ConfigError("Could not start Alice-Stockfish: %s" % err) from err
+    finally:
+        if process is not None:
+            try:
+                kill_process(process)
+            except OSError:
+                pass
+
+
+def validate_minase(conf):
+    command = conf_get(conf, "MinaseCommand", "").strip()
+    if not command:
+        return None
+    network = conf_get(conf, "MinaseEvalFile", "").strip()
+    if not network:
+        raise ConfigError("MinaseCommand requires MinaseEvalFile")
+    process = None
+    try:
+        process = open_process(command, get_engine_dir(conf))
+        init_minase(process, network, 1, 16)
+        probe = go(process, "startpos", [], variant="chushogi", depth=1, timeout=10)
+        if not probe.get("bestmove") or "score" not in probe:
+            raise ConfigError("Minase probe needs a move and a score")
+        return command
+    except Exception as err:
+        raise ConfigError("Minase validation failed: %s" % err) from err
     finally:
         if process is not None:
             try:

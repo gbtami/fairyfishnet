@@ -34,6 +34,7 @@ from .config import (
     validate_engine_dir,
     validate_key,
     validate_memory,
+    validate_minase,
     validate_nnue,
     validate_stockfish_command,
     validate_threads,
@@ -122,6 +123,12 @@ def _run_worker(args, conf):
         except ConfigError as err:
             logging.warning("Alice-Stockfish disabled: %s", err)
 
+    try:
+        minase_command = validate_minase(conf)
+    except ConfigError as err:
+        logging.warning("Minase disabled: %s", err)
+        minase_command = None
+
     # Check .nnue files
     validate_nnue()
 
@@ -131,6 +138,7 @@ def _run_worker(args, conf):
     print("Python:           %s (with requests %s)" % (platform.python_version(), distribution_version("requests")))
     print("EngineDir:        %s" % get_engine_dir(conf))
     print("StockfishCommand: %s" % stockfish_command)
+    print("Minase:           %s" % (minase_command or "disabled"))
     print("AliceStockfish:   %s" % (alice_stockfish_command if alice_stockfish_command else "disabled"))
     print("Key:              %s" % (("*" * len(get_key(conf))) or "(none)"))
 
@@ -181,6 +189,7 @@ def _run_worker(args, conf):
             memory // instances,
             progress_reporter,
             alice_stockfish_command=alice_stockfish_command,
+            minase_command=minase_command,
         )
         for bucket in buckets
     ]
