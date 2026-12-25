@@ -21,6 +21,7 @@ __license__ = "GPLv3+"
 
 DEFAULT_ENDPOINT = "https://pychess-variants.herokuapp.com/fishnet/"
 STOCKFISH_RELEASES = "https://api.github.com/repos/gbtami/Fairy-Stockfish/releases/latest"
+MINASE_RELEASES = "https://api.github.com/repos/gbtami/minase/releases/latest"
 DEFAULT_THREADS = 3
 HASH_MIN = 16
 HASH_DEFAULT = 256

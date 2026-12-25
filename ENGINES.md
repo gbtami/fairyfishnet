@@ -88,21 +88,30 @@ Alice-Stockfish 1.0 does not advertise `UCI_AnalyseMode`.
 
 ## Chu Shogi (Minase)
 
-Build [Minase](https://github.com/stepney141/minase) with
-`cargo build --release --locked` and download a compatible lishogi NNUE network
-from [minase-nets](https://huggingface.co/stepney141/minase-nets). Configure both
-paths in the existing worker configuration. The command runs in `EngineDir`.
+At startup, the worker uses the same GitHub release lookup as Fairy-Stockfish
+to find the matching binary in the [latest Minase release](https://github.com/gbtami/minase/releases/latest).
+It sends `If-Modified-Since` for the cached binary in `EngineDir`. If GitHub
+is unavailable, the worker tries the cached engine. It checks the SHA-256
+of the lishogi NNUE on every startup and downloads a replacement if needed.
+
+To opt out, set `MinaseCommand = disabled` under `[Fishnet]`. To use a manual
+installation, set both paths instead. Relative paths resolve in `EngineDir`.
 
 ```ini
 [Fishnet]
-MinaseCommand = /path/to/minase/target/release/minase --protocol usi
+MinaseCommand = /path/to/minase --protocol usi
 MinaseEvalFile = /path/to/minase.nnue
 ```
 
-Tested with Minase 3.9.0 and the lishogi network ending in `41502087.nnue`.
+Run the fork's [Fishnet binaries workflow](https://github.com/gbtami/minase/actions/workflows/fishnet.yml)
+on `master` with publishing enabled to distribute an engine update. Workers
+pick it up on restart. When changing the NNUE, update `MINASE_NETWORK` and
+`MINASE_NETWORK_SHA256` in `src/fairyfishnet/downloads.py` using the network
+filename and digest from the workflow.
+
 The worker selects `RuleSet=lishogi`, applies its thread and hash budgets, and
 requires a successful USI handshake, ready check, and depth-one move with a
-score before advertising `chushogi`. Missing or invalid settings disable this
+score before advertising `chushogi`. An unusable engine or network disables this
 capability. Restart the worker after changing the command or network.
 
 The adapter converts PyChess FEN and UCI history to extended SFEN and USI,

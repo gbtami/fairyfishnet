@@ -1,8 +1,13 @@
+import hashlib
 import logging
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
 import fairyfishnet.downloads as downloads
+from fairyfishnet.errors import ConfigError
+from tests.helpers import make_conf
 
 
 def test_stockfish_filename_linux_modern(monkeypatch):
@@ -143,3 +148,101 @@ def test_replace_process_waits_and_preserves_spaced_arguments_on_windows(tmp_pat
     child_cwd, child_argument = result_file.read_text(encoding="utf-8").splitlines()
     assert downloads.os.path.normcase(child_cwd) == downloads.os.path.normcase(str(working_directory))
     assert child_argument == spaced_argument
+
+
+@pytest.mark.parametrize(
+    "system,arch,asset",
+    [
+        ("linux", "x86_64", "minase-linux-x86_64"),
+        ("linux", "aarch64", "minase-linux-aarch64"),
+        ("win32", "AMD64", "minase-windows-amd64.exe"),
+        ("darwin", "arm64", "minase-osx-arm64"),
+        ("darwin", "x86_64", "minase-osx-x86_64"),
+    ],
+)
+def test_minase_release_platforms(monkeypatch, system, arch, asset):
+    monkeypatch.setattr(downloads.sys, "platform", system)
+    monkeypatch.setattr(downloads.platform, "machine", lambda: arch)
+    assert downloads.minase_filename() == asset
+
+
+def test_minase_download_updates_engine_and_verifies_cached_network(tmp_path, monkeypatch):
+    conf = make_conf(EngineDir=tmp_path)
+    engine = "minase-osx-arm64"
+    net = downloads.MINASE_NETWORK
+    bodies = {engine: b"engine", net: b"network"}
+    requests = []
+    release_url = "https://api.github.com/repos/gbtami/minase/releases/latest"
+    asset_url = "https://github.com/gbtami/minase/releases/download/fishnet-example/" + engine
+    network_url = "https://github.com/gbtami/minase/releases/latest/download/" + net
+
+    def get(url, timeout, headers=None, stream=False):
+        assert timeout == downloads.HTTP_TIMEOUT
+        requests.append(url)
+        if url == release_url:
+            if "If-Modified-Since" in headers:
+                return SimpleNamespace(status_code=304)
+            asset = {"name": engine, "browser_download_url": asset_url, "size": len(bodies[engine])}
+            return SimpleNamespace(status_code=200, json=lambda: {"tag_name": "fishnet-example", "assets": [asset]})
+        assert stream and url in (asset_url, network_url)
+        body = bodies[url.rsplit("/", 1)[1]]
+        return nullcontext(SimpleNamespace(status_code=200, iter_content=lambda chunk_size: [body]))
+
+    monkeypatch.setattr(downloads.requests, "get", get)
+    monkeypatch.setattr(downloads, "minase_filename", lambda: engine)
+    monkeypatch.setattr(downloads, "MINASE_NETWORK_SHA256", hashlib.sha256(bodies[net]).hexdigest())
+    command, network = downloads.download_minase(conf)
+    assert network == net
+    binary = tmp_path / command.split()[0]
+    assert binary.read_bytes() == bodies[engine]
+    assert downloads.os.access(binary, downloads.os.X_OK)
+    assert (tmp_path / net).read_bytes() == bodies[net]
+    assert downloads.download_minase(conf) == (command, network)
+    assert requests == [release_url, asset_url, network_url, release_url]
+    (tmp_path / net).write_bytes(b"damaged")
+    downloads.download_minase(conf)
+    assert (tmp_path / net).read_bytes() == bodies[net]
+    assert requests[-2:] == [release_url, network_url]
+
+
+def test_minase_offline_start_requires_cached_engine_and_verified_network(tmp_path, monkeypatch):
+    def offline(*args, **kwargs):
+        raise downloads.requests.exceptions.ConnectionError("offline")
+
+    conf = make_conf(EngineDir=tmp_path)
+    monkeypatch.setattr(downloads.requests, "get", offline)
+    monkeypatch.setattr(downloads, "minase_filename", lambda: "minase-test")
+    monkeypatch.setattr(downloads, "MINASE_NETWORK_SHA256", hashlib.sha256(b"network").hexdigest())
+    with pytest.raises(ConfigError):
+        downloads.download_minase(conf)
+    (tmp_path / "minase-test").write_bytes(b"binary")
+    (tmp_path / downloads.MINASE_NETWORK).write_bytes(b"network")
+    assert downloads.download_minase(conf)[1] == downloads.MINASE_NETWORK
+
+
+@pytest.mark.parametrize("failure", ["http", "partial", "sha256", "size"])
+def test_minase_failed_install_preserves_existing_file(tmp_path, monkeypatch, failure):
+    path = tmp_path / ("minase-test" if failure == "size" else downloads.MINASE_NETWORK)
+    path.write_bytes(b"old")
+
+    def chunks(chunk_size):
+        yield b"bad"
+        if failure == "partial":
+            raise downloads.requests.exceptions.ConnectionError("interrupted")
+
+    response = SimpleNamespace(status_code=404 if failure == "http" else 200, iter_content=chunks)
+    monkeypatch.setattr(downloads.requests, "get", lambda *args, **kwargs: nullcontext(response))
+    with pytest.raises(ConfigError):
+        if failure == "size":
+            downloads._install_minase_asset(path, "url", size=10)
+        else:
+            downloads._install_minase_asset(path, "url", sha256=downloads.MINASE_NETWORK_SHA256)
+    assert path.read_bytes() == b"old"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_unsupported_minase_platform_never_downloads(tmp_path, monkeypatch):
+    monkeypatch.setattr(downloads.platform, "machine", lambda: "i686")
+    monkeypatch.setattr(downloads.requests, "get", lambda *args, **kwargs: pytest.fail("unexpected download"))
+    with pytest.raises(ConfigError, match="No precompiled"):
+        downloads.download_minase(make_conf(EngineDir=tmp_path))

@@ -121,6 +121,18 @@ Each worker process still owns only one engine subprocess at a time. It switches
 
 Engine routing and optional-capability invariants are documented in [ENGINES.md](ENGINES.md).
 
+### Chu Shogi with Minase
+
+fairyfishnet checks the [latest Minase release](https://github.com/gbtami/minase/releases/latest)
+at startup on Linux x86-64 and ARM64, Windows x64, and Intel and Apple Silicon Macs.
+It caches the engine and NNUE in `EngineDir`, verifies the network's SHA-256 and
+runs a test search before accepting Chu Shogi jobs. Other variants remain
+available if Minase setup fails.
+
+Set `MinaseCommand = disabled` in `[Fishnet]` to skip the download and decline
+Chu Shogi jobs. [Manual setup and release verification](ENGINES.md#chu-shogi-minase)
+are also available.
+
 ## Development
 
 The repository uses a `src/` package layout and keeps tests under `tests/`.

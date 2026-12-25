@@ -4,6 +4,7 @@ import hashlib
 import pytest
 
 import fairyfishnet.config as config
+import fairyfishnet.downloads as downloads
 from fairyfishnet.errors import ConfigError
 from tests.helpers import make_conf
 
@@ -320,8 +321,26 @@ def test_validate_stockfish_command_rejects_engine_without_custom_ini_support(tm
         config.validate_stockfish_command("./stockfish", conf)
 
 
+def test_minase_defaults_to_download_and_probes_the_installed_pair(tmp_path, monkeypatch):
+    conf = make_conf(EngineDir=tmp_path)
+    process = object()
+    events = []
+    command = "./minase-test --protocol usi"
+    monkeypatch.setattr(downloads, "download_minase", lambda conf: (command, "minase.nnue"))
+    monkeypatch.setattr(config, "open_process", lambda cmd, cwd: events.append((cmd, cwd)) or process)
+    monkeypatch.setattr(config, "init_minase", lambda p, net, threads, memory: events.append((p, net)))
+    monkeypatch.setattr(config, "go", lambda *args, **kwargs: {"bestmove": "d6d7e7", "score": {"cp": 13}})
+    monkeypatch.setattr(config, "kill_process", events.append)
+
+    assert config.validate_minase(conf) == command
+    assert conf.get("Fishnet", "MinaseEvalFile") == "minase.nnue"
+    assert events == [(command, str(tmp_path)), (process, "minase.nnue"), process]
+
+
 def test_minase_capability_requires_a_working_network_and_search(tmp_path, monkeypatch):
     conf = make_conf(EngineDir=str(tmp_path))
+    monkeypatch.setattr(downloads, "download_minase", lambda conf: pytest.fail("unexpected download"))
+    conf.set("Fishnet", "MinaseCommand", "disabled")
     assert config.validate_minase(conf) is None
     conf.set("Fishnet", "MinaseCommand", "./minase --protocol usi")
     with pytest.raises(ConfigError, match="MinaseEvalFile"):

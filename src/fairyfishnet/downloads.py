@@ -5,6 +5,7 @@
 
 """Engine download and fairyfishnet self-update helpers."""
 
+import hashlib
 import logging
 import os
 import platform
@@ -15,16 +16,22 @@ import string
 import struct
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 from .config import get_engine_dir
-from .constants import HTTP_TIMEOUT, STOCKFISH_RELEASES, __version__
+from .constants import HTTP_TIMEOUT, MINASE_RELEASES, STOCKFISH_RELEASES, __version__
 from .dependencies import requests
 from .engine import open_process
-from .errors import ConfigError
+from .errors import ConfigError, JsonResponseError
 from .http_utils import is_newer_version, release_file_url, response_json
 
 X86_MACHINES = frozenset(("amd64", "x86_64", "x86", "i386", "i686"))
+
+MINASE_SIZE_LIMIT = 32 * 1024 * 1024
+MINASE_NETWORK = "minase-nnue-direct_a_128-lishogi-20261215-546d2085.nnue"
+MINASE_NETWORK_SHA256 = "546d2085eeadd7bf54f4e2d3dbe777cdbf6e77698ce3187377b17a2cf3f483c7"
 
 
 def detect_cpu_capabilities():
@@ -104,8 +111,8 @@ def stockfish_filename():
         return "stockfish-%s%s" % (machine, suffix)
 
 
-def download_github_release(conf, release_page, filename):
-    path = os.path.join(get_engine_dir(conf), filename)
+def _github_release_asset(release_page, path: Path):
+    filename = path.name
     logging.info("Engine target path: %s", path)
 
     headers = {}
@@ -127,9 +134,9 @@ def download_github_release(conf, release_page, filename):
     response = requests.get(release_page, headers=headers, timeout=HTTP_TIMEOUT)
     if response.status_code == 304:
         logging.info("Local %s is newer than release", filename)
-        return filename
+        return None
     elif response.status_code != 200:
-        raise ConfigError("Failed to look up latest Stockfish release (status %d)" % (response.status_code,))
+        raise ConfigError("Failed to look up latest engine release (status %d)" % (response.status_code,))
 
     release = response_json(response, "GitHub release lookup")
 
@@ -138,9 +145,15 @@ def download_github_release(conf, release_page, filename):
     for asset in release["assets"]:
         if asset["name"] == filename:
             logging.info("Found %s" % asset["browser_download_url"])
-            break
-    else:
-        raise ConfigError("No precompiled %s for your platform" % filename)
+            return asset
+    raise ConfigError("No precompiled %s for your platform" % filename)
+
+
+def download_github_release(conf, release_page, filename):
+    path = Path(get_engine_dir(conf)) / filename
+    asset = _github_release_asset(release_page, path)
+    if asset is None:
+        return filename
 
     # Download
     logging.info("Downloading %s ...", filename)
@@ -169,6 +182,82 @@ def download_github_release(conf, release_page, filename):
 
 def update_stockfish(conf, filename):
     return download_github_release(conf, STOCKFISH_RELEASES, filename)
+
+
+def minase_filename() -> str:
+    machine = platform.machine().lower()
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    asset = {
+        ("linux", "x86_64"): "minase-linux-x86_64",
+        ("linux", "aarch64"): "minase-linux-aarch64",
+        ("win32", "x86_64"): "minase-windows-amd64.exe",
+        ("darwin", "x86_64"): "minase-osx-x86_64",
+        ("darwin", "aarch64"): "minase-osx-arm64",
+    }.get((sys.platform, arch))
+    if not asset:
+        raise ConfigError("No precompiled Minase for %s on %s" % (machine, sys.platform))
+    return asset
+
+
+def _install_minase_asset(path: Path, url: str, *, size: int | None = None, sha256: str | None = None) -> None:
+    name = path.name
+    temp: Path | None = None
+    try:
+        logging.info("Downloading %s", name)
+        with requests.get(url, stream=True, timeout=HTTP_TIMEOUT) as response:
+            if response.status_code != 200:
+                raise ConfigError("Could not download %s (HTTP %d)" % (name, response.status_code))
+            digest = hashlib.sha256() if sha256 is not None else None
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{name}.", delete=False) as target:
+                temp = Path(target.name)
+                for chunk in response.iter_content(chunk_size=65536):
+                    if target.tell() + len(chunk) > MINASE_SIZE_LIMIT:
+                        raise ConfigError("Oversized Minase download: %s" % name)
+                    target.write(chunk)
+                    if digest is not None:
+                        digest.update(chunk)
+            if digest is not None and digest.hexdigest() != sha256:
+                raise ConfigError("Minase SHA-256 verification failed for %s" % name)
+            if size is not None and temp.stat().st_size != size:
+                raise ConfigError("Unexpected Minase file size: %s" % name)
+            if sha256 is None:
+                temp.chmod(0o755)
+            os.replace(temp, path)
+    except requests.exceptions.RequestException as err:
+        raise ConfigError("Could not download %s (%s)" % (name, type(err).__name__)) from err
+    except OSError as err:
+        raise ConfigError("Could not install %s in EngineDir: %s" % (name, err)) from err
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def _valid_minase_network(path: Path) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MINASE_SIZE_LIMIT:
+            return False
+        return hashlib.sha256(path.read_bytes()).hexdigest() == MINASE_NETWORK_SHA256
+    except OSError as err:
+        raise ConfigError("Could not check %s: %s" % (path.name, err)) from err
+
+
+def download_minase(conf):
+    directory = Path(get_engine_dir(conf))
+    engine = directory / minase_filename()
+    try:
+        asset = _github_release_asset(MINASE_RELEASES, engine)
+        if asset is not None:
+            _install_minase_asset(engine, asset["browser_download_url"], size=asset["size"])
+    except (ConfigError, JsonResponseError, requests.exceptions.RequestException, KeyError, TypeError) as err:
+        if not engine.is_file() or engine.is_symlink():
+            raise ConfigError("Could not update Minase (%s)" % type(err).__name__) from err
+        logging.warning("Minase update failed, probing cached %s", engine.name)
+
+    network = directory / MINASE_NETWORK
+    if not _valid_minase_network(network):
+        url = f"https://github.com/gbtami/minase/releases/latest/download/{network.name}"
+        _install_minase_asset(network, url, sha256=MINASE_NETWORK_SHA256)
+    return os.path.join(".", engine.name) + " --protocol usi", network.name
 
 
 def is_user_site_package():

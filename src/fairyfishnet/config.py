@@ -336,12 +336,18 @@ def validate_alice_stockfish_command(alice_stockfish_command, conf):
 
 
 def validate_minase(conf):
-    command = conf_get(conf, "MinaseCommand", "").strip()
-    if not command:
+    from .downloads import download_minase
+
+    command = conf_get(conf, "MinaseCommand", "download").strip()
+    if not command or command.lower() == "disabled":
         return None
     network = conf_get(conf, "MinaseEvalFile", "").strip()
-    if not network:
-        raise ConfigError("MinaseCommand requires MinaseEvalFile")
+    if command.lower() == "download":
+        command, network = download_minase(conf)
+        # Shared in memory by the workers. Keep the ini and manual overrides intact.
+        conf.set("Fishnet", "MinaseEvalFile", network)
+    elif not network:
+        raise ConfigError("Custom MinaseCommand requires MinaseEvalFile")
     process = None
     try:
         process = open_process(command, get_engine_dir(conf))
